@@ -1,21 +1,58 @@
 name: Publish MQTT image
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: publish-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  test:
+    name: Test Linux ARM64 and AMD64
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate Compose without deployment files
+        env:
+          MI_MQTT_CONFIG_DIR: /etc/python-mi-mqtt
+          PUBLISHED_IMAGE: example.invalid/publisher@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        run: docker compose config --quiet
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # The final Dockerfile stage runs the offline suite on each target.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=publisher
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=publisher,mode=max,ignore-error=true' || '' }}
+          no-cache-filters: runtime
+
   publish:
-    if: github.ref == 'refs/heads/main'
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -44,6 +81,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          cache-from: type=gha,scope=publisher
+          sbom: true
+          provenance: mode=max
           push: true
           tags: |
             ${{ env.IMAGE }}:latest

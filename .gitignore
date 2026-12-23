@@ -160,6 +160,10 @@ cython_debug/
 #.idea/
 
 # Local MQTT settings and broker state
+/config.yaml
 /config.local.yaml
 /mosquitto.conf
+/acl
+/passwords
+/deploy.env
 /data/

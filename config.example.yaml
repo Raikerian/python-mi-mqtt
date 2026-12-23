@@ -1,0 +1,19 @@
+# Copy to the private configuration directory and edit the copy.
+mqtt:
+  broker: mosquitto
+  port: 1883
+  client_name: mi-mqtt-publisher
+  username: publisher
+  password: "REPLACE_WITH_THE_PUBLISHER_PASSWORD"
+
+poll_interval: 60
+
+devices:
+  - ip: "192.0.2.10"
+    token: "REPLACE_WITH_DEVICE_TOKEN"
+    type: airpurifier
+    room: bedroom
+  - ip: "192.0.2.11"
+    token: "REPLACE_WITH_DEVICE_TOKEN"
+    type: airpurifiermiot
+    room: livingroom

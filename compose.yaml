@@ -1,0 +1,73 @@
+name: python-mi-mqtt
+
+x-service: &service
+  restart: unless-stopped
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: local
+    options:
+      max-size: "2m"
+      max-file: "2"
+  networks:
+    - sensors
+
+services:
+  mosquitto:
+    <<: *service
+    image: eclipse-mosquitto:2.1-alpine@sha256:fa12172a051310efe5bcb7a6a11b77bd5faacb82cbacd7742aa758bf024fd8e4
+    container_name: eclipse-mosquitto
+    user: "1883:1883"
+    ports:
+      - "127.0.0.1:1883:1883/tcp"
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=4m,mode=1777
+      - /mosquitto/log:rw,noexec,nosuid,nodev,size=4m,uid=1883,gid=1883,mode=0700
+    volumes:
+      - type: bind
+        source: ${MI_MQTT_CONFIG_DIR:?Set an absolute private directory}/mosquitto.conf
+        target: /mosquitto/config/mosquitto.conf
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MI_MQTT_CONFIG_DIR:?Set an absolute private directory}/passwords
+        target: /mosquitto/config/passwords
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MI_MQTT_CONFIG_DIR:?Set an absolute private directory}/acl
+        target: /mosquitto/config/acl
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MI_MQTT_CONFIG_DIR:?Set an absolute private directory}/data
+        target: /mosquitto/data
+        bind:
+          create_host_path: false
+
+  publisher:
+    <<: *service
+    image: ${PUBLISHED_IMAGE:?Set the publisher image including its reviewed digest}
+    container_name: mi_mqtt_publisher
+    user: "10001:10001"
+    depends_on:
+      - mosquitto
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=8m,mode=1777
+    volumes:
+      - type: bind
+        source: ${MI_MQTT_CONFIG_DIR:?Set an absolute private directory}/config.yaml
+        target: /app/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+
+networks:
+  sensors:
+    driver: bridge
