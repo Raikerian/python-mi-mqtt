@@ -1,5 +1,6 @@
 # Docker image names
 IMAGE_NAME := mi_mqtt_publisher
+PUBLISHED_IMAGE ?= ghcr.io/raikerian/python-mi-mqtt:latest
 MQTT_BROKER_IMAGE := eclipse-mosquitto
 
 # Path to the config.yaml on the host system
@@ -14,6 +15,11 @@ $(MOSQUITTO_CONF):
 	@echo "persistence true" >> $(MOSQUITTO_CONF)
 	@echo "persistence_location /mosquitto/data/" >> $(MOSQUITTO_CONF)
 
+.PHONY: pull
+pull:
+	docker pull "$(PUBLISHED_IMAGE)"
+	docker tag "$(PUBLISHED_IMAGE)" "$(IMAGE_NAME)"
+
 .PHONY: build
 build:
 	@echo "Building Docker image..."
@@ -26,7 +32,7 @@ run:
 	--add-host host.docker.internal:host-gateway \
 	--name $(IMAGE_NAME) \
 	--restart unless-stopped \
-	-v $(CONFIG_PATH):/app/config.yaml \
+	-v "$(CONFIG_PATH):/app/config.yaml:ro" \
 	$(IMAGE_NAME)
 
 .PHONY: logs
@@ -51,6 +57,7 @@ run-broker: $(MOSQUITTO_CONF)
 	mkdir -p $(CURDIR)/data
 	docker run -d \
 	--name $(MQTT_BROKER_IMAGE) \
+	--restart unless-stopped \
 	-v $(CURDIR)/data:/mosquitto/data \
 	-v $(CURDIR)/mosquitto.conf:/mosquitto/config/mosquitto.conf \
 	--network="host" \

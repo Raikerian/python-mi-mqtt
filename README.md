@@ -1,33 +1,33 @@
 # python-mi-mqtt
 
-A service to parse your Xiaomi device metrics and publish them on mqtt broker
+Publish temperature, humidity and air quality readings from Xiaomi air purifiers to MQTT. For example, a Homebridge [Broadlink RM Pro](https://github.com/kiwi-cam/homebridge-broadlink-rm) air conditioner can use these readings.
 
-One of the personal use cases is to publish temperature and humidity to mqtt so it can be connected to the airconditioner in HomeBridge using [homebridge-broadlink-rm](https://github.com/lprhodes/homebridge-broadlink-rm)
+## Run the published image
 
-## Quick start
+Install Docker and Make on the host and clone this repository. Docker selects the ARM64 or x86-64 image for the host. A 64-bit Raspberry Pi OS installation works with the ARM64 image.
 
-1. Make sure you have docker CLI and Make installed
+1. Copy the example to a private file with `cp config.yaml config.local.yaml`. Set the MQTT broker, device IPs, [device tokens](https://github.com/merdok/homebridge-miot/blob/main/obtain_token.md), device types and room names. Keep this file out of Git.
+2. Use your MQTT broker or start the included Linux broker with `make run-broker`. The default broker accepts anonymous connections on port 1883. Restrict access to trusted clients. The publisher can reach the host broker at `host.docker.internal`.
+3. Pull and start the publisher.
 
-1. (optional) If you don't have MQTT broker already execute `make run-broker`, this will start MQTT broker instance on your localhost and expose it to port 1883
+```sh
+make pull
+make run CONFIG_PATH=./config.local.yaml
+make logs
+```
 
-2. Populate `config.yaml` with your MQTT broker info, device IP address, device token and device type. If you are not sure how to get device token, see this extensive guide [here](https://github.com/merdok/homebridge-miot/blob/main/obtain_token.md)
+To upgrade, run `make pull` first. Then use `make stop` and repeat the run command. To use a specific build set `PUBLISHED_IMAGE=ghcr.io/raikerian/python-mi-mqtt:sha-<full-commit-sha>` on the pull command. For a local development build run `make build` in place of `make pull`.
 
-3. Execute `make build` to build the Docker image locally
+## Container releases
 
-4. Execute `make run` to start the application
+GitHub Actions builds and checks both architectures on pushes to `main` and manual runs on that branch. It publishes `ghcr.io/raikerian/python-mi-mqtt:latest` and a tag for the commit. The image contains the application and dependencies. Supply `/app/config.yaml` through a read-only bind mount at runtime.
 
-## Adding more devices
+## Adding devices
 
-Currently only mi airpurifier is supported, however the code is ready for expansion and adding new devices with any metrics you want should be quite easy. Check DEVICE_TYPE_MAP map in the main python file and add corresponding function returning metrics you need.
+Add a function that reads the device metrics, then register it in `DEVICE_TYPE_MAP` in `mi_mqtt.py`.
 
-## Helpful commands
+## Other commands
 
-- `make logs` - to get applicaiton logs
-
-- `make logs-broker` - to get MQTT broker logs if you decided to run it locally
-
-- `make stop` - to stop and cleanup application container
-
-- `make stop-broker` - to stop and cleanup broker container
-
-- `make clean` - to cleanup built docker image
+- `make logs-broker` follows the broker logs.
+- `make stop-broker` stops and removes the local broker container.
+- `make clean` removes the local publisher image tag.

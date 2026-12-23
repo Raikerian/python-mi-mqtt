@@ -1,0 +1,4 @@
+# Only the application and its dependencies belong in the build context.
+**
+!mi_mqtt.py
+!requirements.txt
