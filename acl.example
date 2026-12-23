@@ -1,0 +1,16 @@
+# Exact topic names must match /<room>/<type>/<metric> in config.yaml.
+user publisher
+topic write /bedroom/airpurifier/temperature
+topic write /bedroom/airpurifier/humidity
+topic write /bedroom/airpurifier/aqi
+topic write /livingroom/airpurifiermiot/temperature
+topic write /livingroom/airpurifiermiot/humidity
+topic write /livingroom/airpurifiermiot/aqi
+
+user bedroom
+topic read /bedroom/airpurifier/temperature
+topic read /bedroom/airpurifier/humidity
+
+user livingroom
+topic read /livingroom/airpurifiermiot/temperature
+topic read /livingroom/airpurifiermiot/humidity

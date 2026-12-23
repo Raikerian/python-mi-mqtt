@@ -6,15 +6,25 @@ WORKDIR /build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY requirements.txt .
-RUN python -m pip install --no-cache-dir --prefer-binary --prefix=/install -r requirements.txt
+COPY requirements-build.txt requirements.txt ./
+# Install pinned build tools once. Source builds must use these same backends.
+RUN python -m pip install --no-cache-dir --require-hashes -r requirements-build.txt \
+    && python -m pip install --no-cache-dir --no-build-isolation --require-hashes \
+        --prefix=/install -r requirements.txt
 
-FROM base
+FROM base AS dependencies
 WORKDIR /app
 COPY --from=builder /install/ /usr/local/
+USER 10001:10001
+RUN --network=none python -B -m pip --no-cache-dir check \
+    && python -B -c "import yaml; from miio import AirPurifier, AirPurifierMiot; from paho.mqtt.client import Client, CallbackAPIVersion; Client(CallbackAPIVersion.VERSION2, client_id='build-smoke-test')"
+
+FROM dependencies AS runtime
 COPY mi_mqtt.py .
-# Exercise both architectures without reading config.yaml or contacting a broker.
-RUN python -m pip check \
-    && python -m py_compile mi_mqtt.py \
-    && python -c "import yaml; from miio import AirPurifier, AirPurifierMiot; from paho.mqtt.client import Client; Client('build-smoke-test')"
-CMD ["python", "-u", "/app/mi_mqtt.py"]
+# Test the shipping interpreter, dependencies and application without a network,
+# user configuration, credentials or test files in the resulting image.
+RUN --network=none --mount=type=bind,source=tests,target=/app/tests,ro \
+    test -s tests/test_publisher.py && python -B -m unittest discover -s tests -v
+HEALTHCHECK --interval=30s --timeout=10s --start-period=90s --retries=2 \
+    CMD ["python", "-B", "-u", "/app/mi_mqtt.py", "--healthcheck"]
+CMD ["python", "-B", "-u", "/app/mi_mqtt.py"]

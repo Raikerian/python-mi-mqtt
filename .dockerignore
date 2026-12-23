@@ -1,4 +1,8 @@
-# Only the application and its dependencies belong in the build context.
+# Explicit allowlist. Private configuration never enters the build context.
 **
 !mi_mqtt.py
 !requirements.txt
+!requirements-build.txt
+!tests/
+tests/**
+!tests/test_publisher.py

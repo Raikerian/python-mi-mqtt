@@ -1,75 +1,40 @@
-# Docker image names
-IMAGE_NAME := mi_mqtt_publisher
-PUBLISHED_IMAGE ?= ghcr.io/raikerian/python-mi-mqtt:latest
-MQTT_BROKER_IMAGE := eclipse-mosquitto
+DEPLOY_ENV ?= /etc/python-mi-mqtt/deploy.env
+WAIT_TIMEOUT ?= 270
+COMPOSE = docker compose -f compose.yaml $(if $(strip $(DEPLOY_ENV)),--env-file "$(DEPLOY_ENV)")
 
-# Path to the config.yaml on the host system
-CONFIG_PATH ?= ./config.yaml
+.DEFAULT_GOAL := status
+.PHONY: check pull run deploy reload status logs logs-broker stop build
 
-# Check if mosquitto.conf exists, if not, create it
-MOSQUITTO_CONF := $(CURDIR)/mosquitto.conf
-$(MOSQUITTO_CONF):
-	@echo "Creating mosquitto.conf..."
-	@echo "listener 1883" > $(MOSQUITTO_CONF)
-	@echo "allow_anonymous true" >> $(MOSQUITTO_CONF)
-	@echo "persistence true" >> $(MOSQUITTO_CONF)
-	@echo "persistence_location /mosquitto/data/" >> $(MOSQUITTO_CONF)
+check:
+	$(COMPOSE) config -q
+	@images=$$($(COMPOSE) config --images) || exit 1; \
+	if printf '%s\n' "$$images" | grep -Evq '@sha256:[a-f0-9]{64}$$'; then \
+		echo 'Pin each deployed image by its full sha256 digest.' >&2; exit 1; \
+	fi
 
-.PHONY: pull
-pull:
-	docker pull "$(PUBLISHED_IMAGE)"
-	docker tag "$(PUBLISHED_IMAGE)" "$(IMAGE_NAME)"
+pull: check
+	$(COMPOSE) pull
 
-.PHONY: build
-build:
-	@echo "Building Docker image..."
-	docker build -t $(IMAGE_NAME) .
+run: check
+	$(COMPOSE) up -d --wait --wait-timeout $(WAIT_TIMEOUT)
 
-.PHONY: run
-run:
-	@echo "Running Docker container..."
-	docker run -d \
-	--add-host host.docker.internal:host-gateway \
-	--name $(IMAGE_NAME) \
-	--restart unless-stopped \
-	-v "$(CONFIG_PATH):/app/config.yaml:ro" \
-	$(IMAGE_NAME)
+deploy: pull
+	$(COMPOSE) up -d --wait --wait-timeout $(WAIT_TIMEOUT)
 
-.PHONY: logs
+reload: check
+	$(COMPOSE) up -d --force-recreate --wait --wait-timeout $(WAIT_TIMEOUT)
+
+status:
+	$(COMPOSE) ps -a
+
 logs:
-	@echo "Fetching logs from Docker container..."
-	docker logs -f $(IMAGE_NAME)
+	$(COMPOSE) logs --tail 100 -f publisher
 
-.PHONY: stop
-stop:
-	@echo "Stopping Docker container..."
-	docker stop $(IMAGE_NAME)
-	docker rm $(IMAGE_NAME)
-
-.PHONY: clean
-clean:
-	@echo "Removing Docker image..."
-	docker rmi $(IMAGE_NAME)
-
-.PHONY: run-broker
-run-broker: $(MOSQUITTO_CONF)
-	@echo "Running Mosquitto MQTT broker container..."
-	mkdir -p $(CURDIR)/data
-	docker run -d \
-	--name $(MQTT_BROKER_IMAGE) \
-	--restart unless-stopped \
-	-v $(CURDIR)/data:/mosquitto/data \
-	-v $(CURDIR)/mosquitto.conf:/mosquitto/config/mosquitto.conf \
-	--network="host" \
-	$(MQTT_BROKER_IMAGE)
-
-.PHONY: stop-broker
-stop-broker:
-	@echo "Stopping Mosquitto MQTT broker container..."
-	docker stop $(MQTT_BROKER_IMAGE)
-	docker rm $(MQTT_BROKER_IMAGE)
-
-.PHONY: logs-broker
 logs-broker:
-	@echo "Fetching logs from Docker container..."
-	docker logs -f $(MQTT_BROKER_IMAGE)
+	$(COMPOSE) logs --tail 100 -f mosquitto
+
+stop:
+	$(COMPOSE) stop
+
+build:
+	docker build -t python-mi-mqtt:development .

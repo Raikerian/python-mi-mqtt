@@ -1,108 +1,267 @@
-import os
-import time
-import yaml
-import miio
-import threading
+"""Publish Xiaomi air quality readings to MQTT and track each purifier's health."""
+import argparse
+import json
 import logging
-from paho.mqtt import client as mqtt_client
+import math
+import os
+from pathlib import Path
+import signal
+import tempfile
+import threading
+import time
 
-# Setup logging with time
-logging.basicConfig(
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    level=logging.INFO,
-    datefmt='%Y-%m-%d %H:%M:%S'
-)
-logger = logging.getLogger(__name__)
+import yaml
+from paho.mqtt import client as mqtt
 
-# Load configuration from YAML file
-with open('config.yaml', 'r') as f:
-    config = yaml.safe_load(f)
+logger = logging.getLogger("mi_mqtt")
+HEALTH_FILE = Path("/tmp/mi-mqtt-health.json")
+ACK_TIMEOUT = 10
+METRICS = ("temperature", "humidity", "aqi")
+MODELS = {"airpurifier": "AirPurifier", "airpurifiermiot": "AirPurifierMiot"}
 
-# MQTT details
-BROKER = config['mqtt']['broker']
-PORT = config['mqtt']['port']
-CLIENT_NAME = config['mqtt']['client_name']
-POLL_INTERVAL = config.get('poll_interval', 60)  # Use a default value if not provided
-mqtt_client_instance = None
 
-def on_connect(client, userdata, flags, rc):
-    if rc == 0:
-        logger.info("Connected to MQTT Broker!")
-    else:
-        logger.error(f"Failed to connect to MQTT Broker with return code {rc}")
+def text(value, field):
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{field} must be a non-empty string")
+    return value
 
-def connect_to_mqtt():
-    global mqtt_client_instance
-    mqtt_client_instance = mqtt_client.Client(CLIENT_NAME)
-    mqtt_client_instance.on_connect = on_connect
-    mqtt_client_instance.connect(BROKER, PORT)
-    mqtt_client_instance.loop_start()
 
-def publish_to_mqtt(room, device, metric, value):
+def load_config(path=Path("config.yaml")):
     try:
-        topic = f"/{room}/{device}/{metric}"
-        mqtt_client_instance.publish(topic, value)
-        logger.info(f"Published {metric} = {value} to {topic}")
-    except Exception as e:
-        logger.error(f"Error publishing to MQTT: {e}")
+        config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise ValueError("Cannot read configuration or parse YAML") from None
+    if not isinstance(config, dict) or not isinstance(config.get("mqtt"), dict):
+        raise ValueError("An mqtt section is required")
+    broker = config["mqtt"]
+    for key in ("broker", "client_name"):
+        text(broker.get(key), "mqtt." + key)
+    port = broker.setdefault("port", 1883)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("mqtt.port must be an integer between 1 and 65535")
+    interval = config.setdefault("poll_interval", 60)
+    if type(interval) is not int or not 1 <= interval <= 86400:
+        raise ValueError("poll_interval must be an integer between 1 and 86400")
+    if any(k in broker for k in ("username", "password", "password_file")):
+        text(broker.get("username"), "mqtt.username")
+        if ("password" in broker) == ("password_file" in broker):
+            raise ValueError("Choose exactly one of mqtt.password and mqtt.password_file")
+        if "password_file" in broker:
+            filename = Path(text(broker["password_file"], "mqtt.password_file"))
+            try:
+                broker["password"] = filename.read_text(encoding="utf-8").rstrip("\r\n")
+            except (OSError, UnicodeError):
+                raise ValueError("Cannot read mqtt.password_file") from None
+        text(broker["password"], "mqtt.password")
 
-def fetch_data_airpurifier(device_config):
-    XIAOMI_IP = device_config['ip']
-    air_purifier = miio.AirPurifier(XIAOMI_IP, device_config['token'])
-    logger.info(f"Connecting to Xiaomi Air Purifier at {XIAOMI_IP}")
-    status = air_purifier.status()
-    return {
-        "temperature": status.temperature,
-        "humidity": status.humidity,
-        "aqi": status.aqi
-    }
+    devices = config.get("devices")
+    if not isinstance(devices, list) or not devices:
+        raise ValueError("Provide at least one device")
+    topics = set()
+    for device in devices:
+        if not isinstance(device, dict):
+            raise ValueError("Each device must be a mapping")
+        for key in ("ip", "token", "room", "type"):
+            text(device.get(key), "device." + key)
+        if device["type"] not in MODELS:
+            raise ValueError("Unsupported device type")
+        if any(c in device["room"] for c in "/+#"):
+            raise ValueError("Room must be a single MQTT topic level")
+        topic = (device["room"], device["type"])
+        if topic in topics:
+            raise ValueError("Duplicate room and device type would overwrite sensor data")
+        topics.add(topic)
+    return config
 
-def fetch_data_airpurifier_miot(device_config):
-    XIAOMI_IP = device_config['ip']
-    air_purifier = miio.AirPurifierMiot(XIAOMI_IP, device_config['token'])
-    logger.info(f"Connecting to Xiaomi Air Purifier MIOT at {XIAOMI_IP}")
-    status = air_purifier.status()
-    return {
-        "temperature": status.temperature,
-        "humidity": status.humidity,
-        "aqi": status.aqi
-    }
 
-DEVICE_TYPE_MAP = {
-    "airpurifier": fetch_data_airpurifier,
-    "airpurifiermiot": fetch_data_airpurifier_miot,
-    # Add more device types to the map as needed
-}
+def connect_to_mqtt(broker, connected):
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=broker["client_name"])
+    if "username" in broker:
+        client.username_pw_set(broker["username"], broker["password"])
 
-def fetch_and_publish(device_config):
-    device_type = device_config['type']
-    fetch_func = DEVICE_TYPE_MAP.get(device_type)
-    if not fetch_func:
-        logger.error(f"Unsupported device type: {device_type}")
-        return
+    def on_connect(client, userdata, flags, reason_code, properties):
+        if reason_code == 0:
+            connected.set()
+            logger.info("MQTT connected")
+        else:
+            connected.clear()
+            logger.warning("MQTT connection rejected")
 
-    while True:
-        try:
-            data = fetch_func(device_config)
-            room_name = device_config['room']
-            for metric, value in data.items():
-                publish_to_mqtt(room_name, device_type, metric, str(value))
-        except Exception as e:
-            logger.error(f"Error fetching data from {device_type} device: {e}")
-        # Sleep for the specified interval before fetching data again
-        time.sleep(POLL_INTERVAL)
+    def on_disconnect(client, userdata, flags, reason_code, properties):
+        connected.clear()
+        logger.warning("MQTT disconnected")
+
+    def on_connect_fail(client, userdata):
+        connected.clear()
+        logger.warning("MQTT unavailable, retrying")
+
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.on_connect_fail = on_connect_fail
+    client.max_queued_messages_set(32)
+    client.reconnect_delay_set(min_delay=1, max_delay=60)
+    # Paho's threaded loop retries the first TCP connection as well as reconnects.
+    client.connect_async(broker["broker"], broker["port"], keepalive=30)
+    if client.loop_start() != mqtt.MQTT_ERR_SUCCESS:
+        raise RuntimeError("MQTT network loop failed to start")
+    return client
+
+
+def publish(client, topic, value):
+    receipt = client.publish(topic, str(value), qos=1, retain=False)
+    if receipt.rc != mqtt.MQTT_ERR_SUCCESS:
+        raise RuntimeError("MQTT publish rejected")
+    receipt.wait_for_publish(timeout=ACK_TIMEOUT)
+    if not receipt.is_published():
+        raise TimeoutError("MQTT acknowledgement timed out")
+
+
+def read_device(device):
+    import miio  # Keep the separate health check process lightweight.
+
+    model = getattr(miio, MODELS[device["type"]])
+    status = model(device["ip"], device["token"]).status()
+    return {k: getattr(status, k, None) for k in METRICS}
+
+
+def valid_reading(metric, value):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return False
+    if metric == "humidity":
+        return 0 <= value <= 100
+    if metric == "aqi":
+        return value >= 0
+    return True
+
+
+class Health:
+    """Only device indexes and monotonic timestamps leave this process."""
+
+    def __init__(self, count, interval, path=HEALTH_FILE):
+        self.path = path
+        self.lock = threading.Lock()
+        self.state = {
+            "started": time.monotonic(),
+            "interval": interval,
+            "devices": [{"read": None, "published": None} for _ in range(count)],
+        }
+        self.save()
+
+    def record(self, index, stage):
+        with self.lock:
+            self.state["devices"][index][stage] = time.monotonic()
+            self.save()
+
+    def save(self):
+        with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, delete=False) as tmp:
+            try:
+                json.dump(self.state, tmp, allow_nan=False)
+                tmp.close()
+                os.replace(tmp.name, self.path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+
+
+def healthy(path=HEALTH_FILE):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        now = time.monotonic()
+        started = data["started"]
+        interval = data["interval"]
+        devices = data["devices"]
+        if type(interval) is not int or interval < 1 or not 0 <= started <= now:
+            return False
+        if not isinstance(devices, list) or not devices:
+            return False
+        for device in devices:
+            for field in ("read", "published"):
+                stamp = device[field]
+                if stamp is None:
+                    if now - started >= max(90, 3 * interval):
+                        return False
+                elif not started <= stamp <= now or now - stamp >= 3 * interval:
+                    return False
+        return True
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def poll_once(index, device, client, connected, health):
+    if not connected.is_set():
+        return False
+    try:
+        readings = read_device(device)
+        valid = {k: v for k, v in readings.items() if valid_reading(k, v)}
+        complete = len(valid) == len(METRICS)
+        if complete:
+            health.record(index, "read")
+        for metric, value in valid.items():
+            if not connected.is_set():
+                return False
+            publish(client, f"/{device['room']}/{device['type']}/{metric}", value)
+        if complete:
+            health.record(index, "published")
+        return complete
+    except Exception:
+        # Device and broker errors can contain private configuration or payloads.
+        return False
+
+
+def poll_device(index, device, client, connected, health, stop):
+    interval = health.state["interval"]
+    failures = 0
+    while not stop.is_set():
+        if not connected.wait(timeout=1):
+            continue
+        start = time.monotonic()
+        if poll_once(index, device, client, connected, health):
+            if failures:
+                logger.info("Device %d recovered", index + 1)
+            failures = 0
+        else:
+            failures += 1
+            if failures == 1:
+                logger.warning("Device %d read or publish incomplete", index + 1)
+            elif failures == 3:
+                logger.error("Device %d missed three consecutive updates", index + 1)
+        stop.wait(max(0, interval - (time.monotonic() - start)))
+
 
 def main():
-    connect_to_mqtt()
-    threads = []
-    for device_config in config['devices']:
-        t = threading.Thread(target=fetch_and_publish, args=(device_config,))
-        t.start()
-        threads.append(t)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--healthcheck", action="store_true")
+    if parser.parse_args().healthcheck:
+        return 0 if healthy() else 1
 
-    # Wait for all threads to complete
-    for t in threads:
-        t.join()
+    # Libraries can include device identifiers in their own diagnostic messages.
+    logging.basicConfig(level=logging.CRITICAL, format="%(levelname)s %(message)s")
+    logger.setLevel(logging.INFO)
+    stop = threading.Event()
+    connected = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    try:
+        config = load_config()
+        devices = config["devices"]
+        health = Health(len(devices), config["poll_interval"])
+        client = connect_to_mqtt(config["mqtt"], connected)
+    except ValueError:
+        # Never log arbitrary parsing or client-library errors from private YAML.
+        logger.error("Invalid configuration. Check YAML, credentials and device fields.")
+        return 1
+    except Exception:
+        logger.error("Publisher startup failed")
+        return 1
+    try:
+        for index, device in enumerate(devices):
+            args = (index, device, client, connected, health, stop)
+            threading.Thread(target=poll_device, args=args, daemon=True).start()
+        stop.wait()
+    finally:
+        client.disconnect()
+        client.loop_stop()
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
